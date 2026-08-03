@@ -1,0 +1,1352 @@
+flutter create --platforms android drive_india
+cd drive_india
+rm -rf ios
+dependencies:
+  flutter:
+    sdk: flutter
+  # State Management
+  flutter_riverpod: ^2.5.1
+  riverpod_annotation: ^2.3.5
+
+  # Navigation
+  go_router: ^14.2.1
+
+  # Networking
+  dio: ^5.4.3+1
+
+  # Local Storage
+  flutter_secure_storage: ^9.2.2
+
+  # UI & Utilities
+  flutter_svg: ^2.0.10+1
+  google_fonts: ^6.2.1
+  intl: ^0.19.0
+  pinput: ^4.0.0 # For OTP Input
+  shimmer: ^3.0.0
+  
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  riverpod_generator: ^2.4.0
+  build_runner: ^2.4.9
+  json_serializable: ^6.8.0
+  freezed: ^2.5.2
+lib/
+├── core/
+│   ├── constants/        # API endpoints, Asset paths
+│   ├── network/          # Dio Client, Interceptors
+│   ├── router/           # GoRouter config & Role-based guards
+│   ├── theme/            # Material 3 Theme
+│   └── utils/            # Validators, formatters
+├── features/
+│   ├── auth/             # Login & OTP
+│   ├── customer/         # Customer specific modules (Home, Bidding, etc.)
+│   ├── driver/           # Driver specific modules (KYC, Requests, etc.)
+│   ├── profile/          # Shared Profile
+│   ├── wallet/           # Shared Wallet
+│   └── trip/             # Shared Trip Logic
+├── shared/               # Common widgets (Buttons, TextFields)
+└── main.dart
+// lib/core/network/dio_client.dart
+import 'package:dio/dio.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+
+final dioProvider = Provider<Dio>((ref) {
+  final dio = Dio(BaseOptions(
+    baseUrl: 'https://api.driveindia.com/v1', // Replace with your existing URL
+    connectTimeout: const Duration(seconds: 30),
+    receiveTimeout: const Duration(seconds: 30),
+  ));
+
+  dio.interceptors.add(InterceptorsWrapper(
+    onRequest: (options, handler) async {
+      const storage = FlutterSecureStorage();
+      final token = await storage.read(key: 'jwt_token');
+      if (token != null) {
+        options.headers['Authorization'] = 'Bearer $token';
+      }
+      return handler.next(options);
+    },
+    onError: (DioException e, handler) {
+      // Global error handling (e.g., logout on 401)
+      return handler.next(e);
+    },
+  ));
+
+  return dio;
+});
+// lib/features/auth/providers/auth_provider.dart
+enum UserRole { customer, driver, none }
+
+class AuthState {
+  final UserRole role;
+  final bool isAuthenticated;
+  final bool isLoading;
+
+  AuthState({required this.role, required this.isAuthenticated, this.isLoading = false});
+}
+
+// Logic to fetch user role from JWT or API
+final authProvider = StateNotifierProvider<AuthNotifier, AuthState>((ref) {
+  return AuthNotifier();
+});// lib/core/router/app_router.dart
+final routerProvider = Provider<GoRouter>((ref) {
+  final authState = ref.watch(authProvider);
+
+  return GoRouter(
+    initialLocation: '/login',
+    redirect: (context, state) {
+      final isLoggedIn = authState.isAuthenticated;
+      final isLoggingIn = state.matchedLocation == '/login';
+
+      if (!isLoggedIn) return isLoggingIn ? null : '/login';
+
+      if (isLoggingIn) {
+        return authState.role == UserRole.driver ? '/driver-home' : '/customer-home';
+      }
+
+      return null;
+    },
+    routes: [
+      GoRoute(path: '/login', builder: (context, state) => const LoginScreen()),
+      GoRoute(path: '/otp', builder: (context, state) => const OTPScreen()),
+      // Customer Routes
+      GoRoute(path: '/customer-home', builder: (context, state) => const CustomerDashboard()),
+      // Driver Routes
+      GoRoute(path: '/driver-home', builder: (context, state) => const DriverDashboard()),
+    ],
+  );
+});// lib/core/constants/api_constants.dart
+class ApiConstants {
+  static const String baseUrl = "https://api.driveindia.com/v1"; // Replace with your URL
+  
+  // Auth Endpoints
+  static const String sendOtp = "/auth/send-otp";
+  static const String verifyOtp = "/auth/verify-otp";
+  static const String getProfile = "/auth/me";
+  
+  // Driver KYC
+  static const String uploadDocuments = "/driver/kyc";
+  
+  // Rides
+  static const String createRide = "/rides/create";
+  static const String bidRequest = "/rides/bid";
+}// lib/core/network/dio_client.dart
+import 'package:dio/dio.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import '../constants/api_constants.dart';
+
+final dioProvider = Provider<Dio>((ref) {
+  final dio = Dio(BaseOptions(
+    baseUrl: ApiConstants.baseUrl,
+    headers: {'Content-Type': 'application/json'},
+    connectTimeout: const Duration(seconds: 15),
+  ));
+
+  dio.interceptors.add(InterceptorsWrapper(
+    onRequest: (options, handler) async {
+      const storage = FlutterSecureStorage();
+      final token = await storage.read(key: 'auth_token');
+      if (token != null) {
+        options.headers['Authorization'] = 'Bearer $token';
+      }
+      return handler.next(options);
+    },
+    onError: (DioException e, handler) {
+      // Logic for 401 Unauthorized -> Redirect to Login
+      return handler.next(e);
+    },
+  ));
+  return dio;
+});// lib/features/auth/data/auth_repository.dart
+import 'package:dio/dio.dart';
+import '../../../core/constants/api_constants.dart';
+
+abstract class AuthRepository {
+  Future<void> sendOtp(String phone);
+  Future<Map<String, dynamic>> verifyOtp(String phone, String otp);
+}
+
+class AuthRepositoryImpl implements AuthRepository {
+  final Dio _dio;
+  AuthRepositoryImpl(this._dio);
+
+  @override
+  Future<void> sendOtp(String phone) async {
+    await _dio.post(ApiConstants.sendOtp, data: {'phone': phone});
+  }
+
+  @override
+  Future<Map<String, dynamic>> verifyOtp(String phone, String otp) async {
+    final response = await _dio.post(ApiConstants.verifyOtp, data: {
+      'phone': phone,
+      'otp': otp,
+    });
+    return response.data; // Expecting { token: "...", role: "CUSTOMER" | "DRIVER" }
+  }
+}// lib/features/auth/providers/auth_provider.dart
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+
+enum UserRole { customer, driver, guest }
+
+class AuthState {
+  final UserRole role;
+  final bool isAuthenticated;
+  final bool isLoading;
+
+  AuthState({required this.role, required this.isAuthenticated, this.isLoading = false});
+}
+
+class AuthNotifier extends StateNotifier<AuthState> {
+  final FlutterSecureStorage _storage = const FlutterSecureStorage();
+
+  AuthNotifier() : super(AuthState(role: UserRole.guest, isAuthenticated: false)) {
+    checkAuthStatus();
+  }
+
+  Future<void> checkAuthStatus() async {
+    final token = await _storage.read(key: 'auth_token');
+    final role = await _storage.read(key: 'user_role');
+
+    if (token != null && role != null) {
+      state = AuthState(
+        role: role == 'DRIVER' ? UserRole.driver : UserRole.customer,
+        isAuthenticated: true,
+      );
+    }
+  }
+
+  Future<void> loginSuccess(String token, String role) async {
+    await _storage.write(key: 'auth_token', value: token);
+    await _storage.write(key: 'user_role', value: role);
+    state = AuthState(
+      role: role == 'DRIVER' ? UserRole.driver : UserRole.customer,
+      isAuthenticated: true,
+    );
+  }
+
+  Future<void> logout() async {
+    await _storage.deleteAll();
+    state = AuthState(role: UserRole.guest, isAuthenticated: false);
+  }
+}
+
+final authProvider = StateNotifierProvider<AuthNotifier, AuthState>((ref) => AuthNotifier());
+// lib/core/router/app_router.dart
+final routerProvider = Provider<GoRouter>((ref) {
+  final authState = ref.watch(authProvider);
+
+  return GoRouter(
+    initialLocation: '/splash',
+    routes: [
+      GoRoute(path: '/splash', builder: (context, state) => const SplashScreen()),
+      GoRoute(path: '/login', builder: (context, state) => const LoginScreen()),
+      GoRoute(path: '/customer-dashboard', builder: (context, state) => const CustomerDashboard()),
+      GoRoute(path: '/driver-dashboard', builder: (context, state) => const DriverDashboard()),
+    ],
+    redirect: (context, state) {
+      final bool loggingIn = state.matchedLocation == '/login';
+      
+      if (!authState.isAuthenticated && !loggingIn) return '/login';
+      if (authState.isAuthenticated && loggingIn) {
+        return authState.role == UserRole.driver ? '/driver-dashboard' : '/customer-dashboard';
+      }
+      return null;
+    },
+  );
+});// lib/core/router/app_router.dart
+final routerProvider = Provider<GoRouter>((ref) {
+  final authState = ref.watch(authProvider);
+
+  return GoRouter(
+    initialLocation: '/splash',
+    routes: [
+      GoRoute(path: '/splash', builder: (context, state) => const SplashScreen()),
+      GoRoute(path: '/login', builder: (context, state) => const LoginScreen()),
+      GoRoute(path: '/customer-dashboard', builder: (context, state) => const CustomerDashboard()),
+      GoRoute(path: '/driver-dashboard', builder: (context, state) => const DriverDashboard()),
+    ],
+    redirect: (context, state) {
+      final bool loggingIn = state.matchedLocation == '/login';
+      
+      if (!authState.isAuthenticated && !loggingIn) return '/login';
+      if (authState.isAuthenticated && loggingIn) {
+        return authState.role == UserRole.driver ? '/driver-dashboard' : '/customer-dashboard';
+      }
+      return null;
+    },
+  );
+});// lib/core/router/app_router.dart
+final routerProvider = Provider<GoRouter>((ref) {
+  final authState = ref.watch(authProvider);
+
+  return GoRouter(
+    initialLocation: '/splash',
+    routes: [
+      GoRoute(path: '/splash', builder: (context, state) => const SplashScreen()),
+      GoRoute(path: '/login', builder: (context, state) => const LoginScreen()),
+      GoRoute(path: '/customer-dashboard', builder: (context, state) => const CustomerDashboard()),
+      GoRoute(path: '/driver-dashboard', builder: (context, state) => const DriverDashboard()),
+    ],
+    redirect: (context, state) {
+      final bool loggingIn = state.matchedLocation == '/login';
+      
+      if (!authState.isAuthenticated && !loggingIn) return '/login';
+      if (authState.isAuthenticated && loggingIn) {
+        return authState.role == UserRole.driver ? '/driver-dashboard' : '/customer-dashboard';
+      }
+      return null;
+    },
+  );
+});// lib/features/auth/presentation/splash_screen.dart
+class SplashScreen extends ConsumerWidget {
+  const SplashScreen({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    // Initializing auth state check
+    Future.delayed(const Duration(seconds: 2), () {
+      ref.read(authProvider.notifier).checkAuthStatus();
+    });
+
+    return Scaffold(
+      body: Center(
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Image.asset('assets/logo.png', width: 150),
+            const SizedBox(height: 20),
+            const CircularProgressIndicator(),
+          ],
+        ),
+      ),
+    );
+  }
+}// lib/features/auth/presentation/login_screen.dart
+class LoginScreen extends StatefulWidget {
+  const LoginScreen({super.key});
+
+  @override
+  State<LoginScreen> createState() => _LoginScreenState();
+}
+
+class _LoginScreenState extends State<LoginScreen> {
+  final _phoneController = TextEditingController();
+  bool _otpSent = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text("Drive India Login")),
+      body: Padding(
+        padding: const EdgeInsets.all(20.0),
+        child: Column(
+          children: [
+            TextField(
+              controller: _phoneController,
+              decoration: const InputDecoration(labelText: "Phone Number", prefixText: "+91 "),
+              keyboardType: TextInputType.phone,
+            ),
+            const SizedBox(height: 20),
+            if (!_otpSent)
+              ElevatedButton(
+                onPressed: () => _handleSendOtp(),
+                child: const Text("Send OTP"),
+              )
+            else
+              const OtpVerificationWidget(), // Componentized 6-digit input
+          ],
+        ),
+      ),
+    );
+  }
+  
+  void _handleSendOtp() {
+    // Call AuthRepository.sendOtp
+    setState(() => _otpSent = true);
+  }
+}lib/
+├── core/
+│   ├── constants/        # API endpoints (Empty), App Constants
+│   ├── theme/            # Material 3 Theme Configuration
+│   ├── router/           # GoRouter logic & Role guards
+│   └── errors/           # Failure & Exception classes
+├── data/
+│   ├── repositories/     # Concrete Implementations (TODO)
+│   └── sources/          # Remote/Local Data Sources (TODO)
+├── domain/
+│   ├── entities/         # TODO: Data models from Backend
+│   └── repositories/     # Abstract Repository Interfaces
+├── features/
+│   ├── auth/             # Login, OTP, Role Logic
+│   ├── customer/         # Dashboard, Booking, Bidding
+│   ├── driver/           # Dashboard, Bidding, KYC, Posts
+│   ├── wallet/           # Shared Wallet UI
+│   ├── trip/             # History, Tracking UI
+│   └── profile/          # Shared Profile, Support, SOS
+├── shared/               # Reusable Widgets (Buttons, Inputs, Cards)
+└── main.dart
+// lib/core/router/app_router.dart
+import 'package:flutter/material.dart';
+import 'package:go_router/go_router.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+// Imports for screens (referencing files created below)
+
+final routerProvider = Provider<GoRouter>((ref) {
+  return GoRouter(
+    initialLocation: '/splash',
+    routes: [
+      GoRoute(path: '/splash', builder: (context, state) => const SplashScreen()),
+      GoRoute(path: '/login', builder: (context, state) => const LoginScreen()),
+      GoRoute(path: '/otp', builder: (context, state) => const OtpScreen()),
+      
+      // Customer Shell
+      GoRoute(path: '/customer', builder: (context, state) => const CustomerMainScreen()),
+      
+      // Driver Shell
+      GoRoute(path: '/driver', builder: (context, state) => const DriverMainScreen()),
+      
+      // Shared Routes
+      GoRoute(path: '/wallet', builder: (context, state) => const WalletScreen()),
+      GoRoute(path: '/profile', builder: (context, state) => const ProfileScreen()),
+      GoRoute(path: '/sos', builder: (context, state) => const SosScreen()),
+    ],
+  );
+});
+// lib/domain/repositories/auth_repository.dart
+abstract class AuthRepository {
+  Future<void> requestOtp(String phone);
+  Future<dynamic> verifyOtp(String phone, String code); // TODO: Return AuthResponse model
+}
+
+// lib/domain/repositories/ride_repository.dart
+abstract class RideRepository {
+  Future<void> createBooking(dynamic bookingData); // TODO: Replace with RideRequest model
+  Future<List<dynamic>> getActiveRequests(); // TODO: Replace with Ride model
+  Future<void> placeBid(String rideId, double amount);
+}
+
+// lib/domain/repositories/wallet_repository.dart
+abstract class WalletRepository {
+  Future<dynamic> getBalance(); // TODO: Replace with Wallet model
+  Future<List<dynamic>> getTransactions(); // TODO: Replace with Transaction model
+}
+// lib/features/auth/presentation/login_screen.dart
+class LoginScreen extends ConsumerWidget {
+  const LoginScreen({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    return Scaffold(
+      body: Padding(
+        padding: const EdgeInsets.all(24.0),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text("Drive India", style: Theme.of(context).textTheme.headlineLarge),
+            const SizedBox(height: 8),
+            const Text("Enter your mobile number to continue"),
+            const SizedBox(height: 32),
+            TextField(
+              keyboardType: TextInputType.phone,
+              decoration: InputDecoration(
+                prefixText: "+91 ",
+                hintText: "00000 00000",
+                border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+              ),
+            ),
+            const SizedBox(height: 24),
+            ElevatedButton(
+              onPressed: () => context.push('/otp'),
+              child: const Text("Get OTP"),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}// lib/features/customer/presentation/customer_dashboard.dart
+class CustomerDashboard extends StatelessWidget {
+  const CustomerDashboard({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return SingleChildScrollView(
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        children: [
+          _buildRideTypeCard(context, "One Way", Icons.arrow_forward),
+          _buildRideTypeCard(context, "Round Trip", Icons.sync),
+          _buildRideTypeCard(context, "Fix Rate", Icons.currency_rupee),
+          const SizedBox(height: 20),
+          _buildActiveBidsSection(),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildRideTypeCard(BuildContext context, String title, IconData icon) {
+    return Card(
+      margin: const EdgeInsets.only(bottom: 12),
+      child: ListTile(
+        leading: Icon(icon, color: Theme.of(context).primaryColor),
+        title: Text(title, style: const TextStyle(fontWeight: FontWeight.bold)),
+        trailing: const Icon(Icons.chevron_right),
+        onTap: () {}, // Navigation to specific booking UI
+      ),
+    );
+  }
+}// lib/features/driver/presentation/driver_dashboard.dart
+class DriverDashboard extends StatefulWidget {
+  const DriverDashboard({super.key});
+
+  @override
+  State<DriverDashboard> createState() => _DriverDashboardState();
+}
+
+class _DriverDashboardState extends State<DriverDashboard> {
+  bool isOnline = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text("Driver Console"),
+        actions: [
+          Switch(
+            value: isOnline,
+            onChanged: (val) => setState(() => isOnline = val),
+          )
+        ],
+      ),
+      body: isOnline 
+        ? _buildRequestList() 
+        : const Center(child: Text("Go online to see requests")),
+    );
+  }
+
+  Widget _buildRequestList() {
+    return ListView.builder(
+      itemCount: 5,
+      itemBuilder: (context, index) => Card(
+        margin: const EdgeInsets.all(8),
+        child: ListTile(
+          title: const Text("New Ride Request"),
+          subtitle: const Text("Pickup: Location A -> Drop: Location B"),
+          trailing: ElevatedButton(
+            onPressed: () {}, // Action to Bid
+            child: const Text("Bid"),
+          ),
+        ),
+      ),
+    );
+  }
+}// lib/features/wallet/presentation/wallet_screen.dart
+class WalletScreen extends StatelessWidget {
+  const WalletScreen({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text("Wallet")),
+      body: Column(
+        children: [
+          Container(
+            padding: const EdgeInsets.all(32),
+            color: Theme.of(context).primaryColorContainer,
+            width: double.infinity,
+            child: const Column(
+              children: [
+                Text("Total Balance"),
+                Text("₹ 0.00", style: TextStyle(fontSize: 32, fontWeight: FontWeight.bold)),
+              ],
+            ),
+          ),
+          Expanded(
+            child: ListView(
+              children: const [
+                ListTile(title: Text("Recent Transactions"), subtitle: Text("No transactions yet")),
+              ],
+            ),
+          )
+        ],
+      ),
+    );
+  }
+}// lib/features/profile/presentation/sos_screen.dart
+class SosScreen extends StatelessWidget {
+  const SosScreen({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: Colors.red.shade50,
+      appBar: AppBar(title: const Text("Emergency SOS")),
+      body: Center(
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            const Icon(Icons.warning_amber_rounded, size: 100, color: Colors.red),
+            const SizedBox(height: 20),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(backgroundColor: Colors.red, foregroundColor: Colors.white),
+              onPressed: () {}, // Trigger Backend SOS API
+              child: const Text("ALERT AUTHORITIES"),
+            )
+          ],
+        ),
+      ),
+    );
+  }
+}// lib/core/constants/api_constants.dart
+class ApiConstants {
+  static const String baseUrl = "https://your-api-domain.com"; // Replace with production URL
+  
+  // Auth
+  static const String sendOtp = "/auth/send-otp";
+  static const String verifyOtp = "/auth/verify-otp";
+  static const String getProfile = "/auth/me";
+
+  // Bookings
+  static const String createBooking = "/bookings/request";
+  static const String activeRequests = "/bookings/active-requests";
+  static const String submitBid = "/bookings/{id}/bid";
+  static const String acceptBid = "/bookings/bids/{bidId}/accept";
+
+  // Drivers
+  static const String postRequirement = "/drivers/post-requirement";
+  static const String getRequirements = "/drivers/requirements";
+  static const String upgradeSubscription = "/subscriptions/upgrade";
+
+  // Trips & Wallet
+  static const String tripHistory = "/trips/history";
+  static const String rateTrip = "/trips/{id}/rate";
+  static const String walletBalance = "/wallet/balance";
+  
+  // SOS
+  static const String triggerSos = "/sos/trigger";
+}// lib/core/network/dio_client.dart
+import 'package:dio/dio.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+
+final dioProvider = Provider<Dio>((ref) {
+  final dio = Dio(BaseOptions(
+    baseUrl: ApiConstants.baseUrl,
+    connectTimeout: const Duration(seconds: 15),
+    receiveTimeout: const Duration(seconds: 15),
+    headers: {'Content-Type': 'application/json'},
+  ));
+
+  dio.interceptors.add(InterceptorsWrapper(
+    onRequest: (options, handler) async {
+      const storage = FlutterSecureStorage();
+      final token = await storage.read(key: 'jwt_token');
+      if (token != null) {
+        options.headers['Authorization'] = 'Bearer $token';
+      }
+      return handler.next(options);
+    },
+    onError: (e, handler) {
+      if (e.response?.statusCode == 401) {
+        // Handle Logout logic if token expires
+      }
+      return handler.next(e);
+    },
+  ));
+  return dio;
+});
+// lib/features/auth/data/models/user_model.dart
+class User {
+  final String id;
+  final String phone;
+  final String role; // CUSTOMER or DRIVER
+  final String? name;
+  final bool isActive;
+
+  User({required this.id, required this.phone, required this.role, this.name, required this.isActive});
+
+  factory User.fromJson(Map<String, dynamic> json) => User(
+    id: json['id'],
+    phone: json['phone'],
+    role: json['role'],
+    name: json['name'],
+    isActive: json['isActive'] ?? true,
+  );
+}// lib/features/auth/providers/auth_provider.dart
+enum AuthStatus { authenticated, unauthenticated, loading, initial }
+
+class AuthState {
+  final AuthStatus status;
+  final User? user;
+  AuthState({required this.status, this.user});
+}
+
+class AuthNotifier extends StateNotifier<AuthState> {
+  final Ref ref;
+  final _storage = const FlutterSecureStorage();
+
+  AuthNotifier(this.ref) : super(AuthState(status: AuthStatus.initial)) {
+    checkAutoLogin();
+  }
+
+  Future<void> checkAutoLogin() async {
+    final token = await _storage.read(key: 'jwt_token');
+    if (token != null) {
+      try {
+        final response = await ref.read(dioProvider).get(ApiConstants.getProfile);
+        final user = User.fromJson(response.data);
+        state = AuthState(status: AuthStatus.authenticated, user: user);
+      } catch (e) {
+        state = AuthState(status: AuthStatus.unauthenticated);
+      }
+    } else {
+      state = AuthState(status: AuthStatus.unauthenticated);
+    }
+  }
+
+  Future<void> verifyOtp(String phone, String code) async {
+    state = AuthState(status: AuthStatus.loading);
+    try {
+      final response = await ref.read(dioProvider).post(ApiConstants.verifyOtp, data: {
+        'phone': phone,
+        'otp': code,
+      });
+      
+      final token = response.data['access_token'];
+      final user = User.fromJson(response.data['user']);
+      
+      await _storage.write(key: 'jwt_token', value: token);
+      state = AuthState(status: AuthStatus.authenticated, user: user);
+    } catch (e) {
+      state = AuthState(status: AuthStatus.unauthenticated);
+    }
+  }
+}
+
+final authProvider = StateNotifierProvider<AuthNotifier, AuthState>((ref) => AuthNotifier(ref));
+// lib/features/auth/providers/auth_provider.dart
+enum AuthStatus { authenticated, unauthenticated, loading, initial }
+
+class AuthState {
+  final AuthStatus status;
+  final User? user;
+  AuthState({required this.status, this.user});
+}
+
+class AuthNotifier extends StateNotifier<AuthState> {
+  final Ref ref;
+  final _storage = const FlutterSecureStorage();
+
+  AuthNotifier(this.ref) : super(AuthState(status: AuthStatus.initial)) {
+    checkAutoLogin();
+  }
+
+  Future<void> checkAutoLogin() async {
+    final token = await _storage.read(key: 'jwt_token');
+    if (token != null) {
+      try {
+        final response = await ref.read(dioProvider).get(ApiConstants.getProfile);
+        final user = User.fromJson(response.data);
+        state = AuthState(status: AuthStatus.authenticated, user: user);
+      } catch (e) {
+        state = AuthState(status: AuthStatus.unauthenticated);
+      }
+    } else {
+      state = AuthState(status: AuthStatus.unauthenticated);
+    }
+  }
+
+  Future<void> verifyOtp(String phone, String code) async {
+    state = AuthState(status: AuthStatus.loading);
+    try {
+      final response = await ref.read(dioProvider).post(ApiConstants.verifyOtp, data: {
+        'phone': phone,
+        'otp': code,
+      });
+      
+      final token = response.data['access_token'];
+      final user = User.fromJson(response.data['user']);
+      
+      await _storage.write(key: 'jwt_token', value: token);
+      state = AuthState(status: AuthStatus.authenticated, user: user);
+    } catch (e) {
+      state = AuthState(status: AuthStatus.unauthenticated);
+    }
+  }
+}
+
+final authProvider = StateNotifierProvider<AuthNotifier, AuthState>((ref) => AuthNotifier(ref));
+// lib/features/auth/providers/auth_provider.dart
+enum AuthStatus { authenticated, unauthenticated, loading, initial }
+
+class AuthState {
+  final AuthStatus status;
+  final User? user;
+  AuthState({required this.status, this.user});
+}
+
+class AuthNotifier extends StateNotifier<AuthState> {
+  final Ref ref;
+  final _storage = const FlutterSecureStorage();
+
+  AuthNotifier(this.ref) : super(AuthState(status: AuthStatus.initial)) {
+    checkAutoLogin();
+  }
+
+  Future<void> checkAutoLogin() async {
+    final token = await _storage.read(key: 'jwt_token');
+    if (token != null) {
+      try {
+        final response = await ref.read(dioProvider).get(ApiConstants.getProfile);
+        final user = User.fromJson(response.data);
+        state = AuthState(status: AuthStatus.authenticated, user: user);
+      } catch (e) {
+        state = AuthState(status: AuthStatus.unauthenticated);
+      }
+    } else {
+      state = AuthState(status: AuthStatus.unauthenticated);
+    }
+  }
+
+  Future<void> verifyOtp(String phone, String code) async {
+    state = AuthState(status: AuthStatus.loading);
+    try {
+      final response = await ref.read(dioProvider).post(ApiConstants.verifyOtp, data: {
+        'phone': phone,
+        'otp': code,
+      });
+      
+      final token = response.data['access_token'];
+      final user = User.fromJson(response.data['user']);
+      
+      await _storage.write(key: 'jwt_token', value: token);
+      state = AuthState(status: AuthStatus.authenticated, user: user);
+    } catch (e) {
+      state = AuthState(status: AuthStatus.unauthenticated);
+    }
+  }
+}
+
+final authProvider = StateNotifierProvider<AuthNotifier, AuthState>((ref) => AuthNotifier(ref));
+// lib/core/router/app_router.dart
+final routerProvider = Provider<GoRouter>((ref) {
+  final authState = ref.watch(authProvider);
+
+  return GoRouter(
+    initialLocation: '/splash',
+    redirect: (context, state) {
+      if (authState.status == AuthStatus.initial || authState.status == AuthStatus.loading) return null;
+
+      final isLoggingIn = state.matchedLocation == '/login';
+      
+      if (authState.status == AuthStatus.unauthenticated) {
+        return isLoggingIn ? null : '/login';
+      }
+
+      if (isLoggingIn) {
+        return authState.user?.role == 'DRIVER' ? '/driver-dashboard' : '/customer-dashboard';
+      }
+
+      return null;
+    },
+    routes: [
+      GoRoute(path: '/splash', builder: (context, state) => const SplashScreen()),
+      GoRoute(path: '/login', builder: (context, state) => const LoginScreen()),
+      GoRoute(path: '/customer-dashboard', builder: (context, state) => const CustomerMainScreen()),
+      GoRoute(path: '/driver-dashboard', builder: (context, state) => const DriverMainScreen()),
+    ],
+  );
+});// lib/features/customer/data/booking_repository.dart
+class BookingRepository {
+  final Dio _dio;
+  BookingRepository(this._dio);
+
+  Future<void> requestRide({
+    required String type, // ONE_WAY, ROUND_TRIP, etc.
+    required String pickup,
+    required String drop,
+    required double fare,
+  }) async {
+    await _dio.post(ApiConstants.createBooking, data: {
+      'type': type,
+      'pickupLocation': pickup,
+      'dropLocation': drop,
+      'fare': fare,
+    });
+  }
+}// lib/features/customer/presentation/screens/dashboard.dart
+class CustomerDashboard extends ConsumerWidget {
+  const CustomerDashboard({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    return Scaffold(
+      appBar: AppBar(title: const Text("Drive India")),
+      body: GridView.count(
+        padding: const EdgeInsets.all(16),
+        crossAxisCount: 2,
+        children: [
+          _buildRideCard(context, "One Way", Icons.arrow_forward, 'ONE_WAY'),
+          _buildRideCard(context, "Round Trip", Icons.sync, 'ROUND_TRIP'),
+          _buildRideCard(context, "Fix Rate", Icons.currency_rupee, 'FIX_RATE'),
+          _buildRideCard(context, "Bid For Ride", Icons.gavel, 'BID_FOR_RIDE'),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildRideCard(BuildContext context, String title, IconData icon, String type) {
+    return Card(
+      child: InkWell(
+        onTap: () => _navigateToBooking(context, type),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [Icon(icon, size: 40), Text(title)],
+        ),
+      ),
+    );
+  }
+}// lib/features/driver/presentation/screens/post_requirement.dart
+class PostRequirementScreen extends ConsumerStatefulWidget {
+  const PostRequirementScreen({super.key});
+  @override
+  ConsumerState<PostRequirementScreen> createState() => _PostRequirementState();
+}
+
+class _PostRequirementState extends ConsumerState<PostRequirementScreen> {
+  final _fromController = TextEditingController();
+  final _toController = TextEditingController();
+  final _rateController = TextEditingController();
+
+  void _submit() async {
+    await ref.read(dioProvider).post(ApiConstants.postRequirement, data: {
+      'fromCity': _fromController.text,
+      'toCity': _toController.text,
+      'rate': double.parse(_rateController.text),
+      'availableDate': DateTime.now().toIso8601String(),
+    });
+    // Handle success
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text("Post Your Route")),
+      body: ListView(
+        padding: const EdgeInsets.all(20),
+        children: [
+          TextField(controller: _fromController, decoration: const InputDecoration(labelText: "From City")),
+          TextField(controller: _toController, decoration: const InputDecoration(labelText: "To City")),
+          TextField(controller: _rateController, decoration: const InputDecoration(labelText: "Expected Rate")),
+          const SizedBox(height: 20),
+          ElevatedButton(onPressed: _submit, child: const Text("Post Requirement")),
+        ],
+      ),
+    );
+  }
+}// lib/features/shared/presentation/screens/sos_screen.dart
+class SosScreen extends ConsumerWidget {
+  const SosScreen({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    return Scaffold(
+      backgroundColor: Colors.red.shade900,
+      body: Center(
+        child: InkWell(
+          onLongPress: () async {
+            // Trigger SOS API
+            await ref.read(dioProvider).post(ApiConstants.triggerSos, data: {
+              'lat': 0.0, // Get real GPS
+              'lng': 0.0,
+            });
+            ScaffoldMessenger.of(context).showSnackBar(const ApiResponseSnackBar("SOS Alert Sent"));
+          },
+          child: Container(
+            padding: const EdgeInsets.all(50),
+            decoration: const BoxDecoration(color: Colors.red, shape: BoxShape.circle),
+            child: const Text("SOS", style: TextStyle(fontSize: 40, color: Colors.white, fontWeight: FontWeight.bold)),
+          ),
+        ),
+      ),
+    );
+  }
+}// lib/features/driver/data/kyc_repository.dart
+class KYCRepository {
+  final Dio _dio;
+  KYCRepository(this._dio);
+
+  Future<void> uploadKYC({
+    required String licenseNumber,
+    required String aadhaarNumber,
+    required String licensePath,
+    required String aadhaarPath,
+    required String selfiePath,
+  }) async {
+    final formData = FormData.fromMap({
+      'licenseNumber': licenseNumber,
+      'aadhaarNumber': aadhaarNumber,
+      'licenseFile': await MultipartFile.fromFile(licensePath),
+      'aadhaarFile': await MultipartFile.fromFile(aadhaarPath),
+      'selfieFile': await MultipartFile.fromFile(selfiePath),
+    });
+
+    await _dio.post('/driver/kyc/upload', data: formData); // Matches backend controller
+  }
+}// lib/features/driver/presentation/screens/kyc_status_screen.dart
+class KYCStatusScreen extends ConsumerWidget {
+  const KYCStatusScreen({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final user = ref.watch(authProvider).user;
+    final bool isVerified = user?.driverDetails?.isVerified ?? false;
+
+    return Scaffold(
+      appBar: AppBar(title: const Text("Verification Status")),
+      body: Center(
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(
+              isVerified ? Icons.verified : Icons.pending_actions,
+              size: 80,
+              color: isVerified ? Colors.green : Colors.orange,
+            ),
+            const SizedBox(height: 16),
+            Text(
+              isVerified ? "Account Verified" : "Verification Pending",
+              style: Theme.of(context).textTheme.headlineSmall,
+            ),
+            const Padding(
+              padding: EdgeInsets.all(24.0),
+              child: Text("Verification usually takes 24-48 hours. You will be notified via SMS/Push."),
+            ),
+            if (!isVerified)
+              ElevatedButton(
+                onPressed: () => context.push('/driver/kyc-upload'),
+                child: const Text("Re-upload Documents"),
+              )
+          ],
+        ),
+      ),
+    );
+  }
+}// lib/features/wallet/data/models/transaction_model.dart
+enum TransactionCategory { RIDE_EARNING, SUBSCRIPTION_PURCHASE, WALLET_TOPUP, PAYOUT, CASHBACK }
+
+class TransactionModel {
+  final String id;
+  final double amount;
+  final String type; // CREDIT / DEBIT
+  final TransactionCategory category;
+  final DateTime createdAt;
+  final String? remark;
+
+  TransactionModel({required this.id, required this.amount, required this.type, required this.category, required this.createdAt, this.remark});
+
+  factory TransactionModel.fromJson(Map<String, dynamic> json) => TransactionModel(
+    id: json['id'],
+    amount: json['amount'].toDouble(),
+    type: json['type'],
+    category: TransactionCategory.values.byName(json['category']),
+    createdAt: DateTime.parse(json['createdAt']),
+    remark: json['remark'],
+  );
+}
+// lib/features/wallet/presentation/screens/wallet_screen.dart
+class WalletScreen extends ConsumerWidget {
+  const WalletScreen({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final walletAsync = ref.watch(walletTransactionsProvider);
+
+    return Scaffold(
+      appBar: AppBar(title: const Text("My Wallet")),
+      body: RefreshIndicator(
+        onRefresh: () => ref.refresh(walletTransactionsProvider.future),
+        child: Column(
+          children: [
+            _buildBalanceCard(context, ref),
+            const Divider(),
+            Expanded(
+              child: walletAsync.when(
+                data: (txns) => ListView.builder(
+                  itemCount: txns.length,
+                  itemBuilder: (context, i) => ListTile(
+                    leading: _getCategoryIcon(txns[i].category),
+                    title: Text(txns[i].category.name.replaceAll('_', ' ')),
+                    subtitle: Text(DateFormat('dd MMM yyyy').format(txns[i].createdAt)),
+                    trailing: Text(
+                      "${txns[i].type == 'CREDIT' ? '+' : '-'} ₹${txns[i].amount}",
+                      style: TextStyle(
+                        color: txns[i].type == 'CREDIT' ? Colors.green : Colors.red,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ),
+                ),
+                loading: () => const Center(child: CircularProgressIndicator()),
+                error: (e, s) => Center(child: Text("Error loading transactions")),
+              ),
+            ),
+          ],
+        ),
+      ),// lib/core/network/socket_service.dart
+import 'package:socket_io_client/socket_io_client.dart' as IO;
+
+final socketServiceProvider = Provider((ref) => TrackingService());
+
+class TrackingService {
+  late IO.Socket socket;
+
+  void init(String token) {
+    socket = IO.io(ApiConstants.baseUrl, 
+      IO.OptionBuilder()
+        .setTransports(['websocket'])
+        .setAuth({'token': token})
+        .build());
+    socket.connect();
+  }
+
+  void updateDriverLocation(String bookingId, double lat, double lng) {
+    socket.emit('updateLocation', {
+      'bookingId': bookingId,
+      'lat': lat,
+      'lng': lng,
+    });
+  }
+
+  void listenToLocation(String bookingId, Function(double, double) onLocation) {
+    socket.on('location_$bookingId', (data) {
+      onLocation(data['lat'], data['lng']);
+    });
+  }// lib/features/trip/presentation/screens/live_tracking_screen.dart
+class LiveTrackingScreen extends ConsumerStatefulWidget {
+  final String bookingId;
+  const LiveTrackingScreen({required this.bookingId, super.key});
+
+  @override
+  ConsumerState<LiveTrackingScreen> createState() => _LiveTrackingState();
+}
+
+class _LiveTrackingState extends ConsumerState<LiveTrackingScreen> {
+  GoogleMapController? _controller;
+  Set<Marker> _markers = {};
+
+  @override
+  void initState() {
+    super.initState();
+    ref.read(socketServiceProvider).listenToLocation(widget.bookingId, (lat, lng) {
+      _updateMarker(lat, lng);
+    });
+  }
+
+  void _updateMarker(double lat, double lng) {
+    setState(() {
+      _markers.add(Marker(
+        markerId: const MarkerId('driver'),
+        position: LatLng(lat, lng),
+        icon: BitmapDescriptor.defaultMarkerWithHue(BitmapDescriptor.hueAzure),
+      ));
+    });
+    _controller?.animateCamera(CameraUpdate.newLatLng(LatLng(lat, lng)));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      body: GoogleMap(
+        initialCameraPosition: const CameraPosition(target: LatLng(20.5937, 78.9629), zoom: 14),
+        markers: _markers,
+        onMapCreated: (c) => _controller = c,
+      ),
+    );
+  }// lib/core/services/notification_service.dart
+class PushNotificationService {
+  final FirebaseMessaging _fcm = FirebaseMessaging.instance;
+
+  Future<void> initialize(WidgetRef ref) async {
+    NotificationSettings settings = await _fcm.requestPermission();
+    if (settings.authorizationStatus == AuthorizationStatus.authorized) {
+      String? token = await _fcm.getToken();
+      // Update token in backend
+      await ref.read(dioProvider).post('/auth/update-fcm', data: {'token': token});
+
+      FirebaseMessaging.onMessage.listen((RemoteMessage message) {
+        // Show Local Notification
+      });
+
+      FirebaseMessaging.onMessageOpenedApp.listen((message) {
+        // GoRouter deep linking logic
+      });
+    }
+  }
+}
+}
+}
+    );
+  }
+}// lib/features/profile/presentation/screens/settings_screen.dart
+class SettingsScreen extends ConsumerWidget {
+  const SettingsScreen({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    return Scaffold(
+      appBar: AppBar(title: const Text("Settings")),
+      body: ListView(
+        children: [
+          ListTile(
+            leading: const Icon(Icons.person),
+            title: const Text("Edit Profile"),
+            onTap: () => context.push('/profile/edit'),
+          ),
+          ListTile(
+            leading: const Icon(Icons.language),
+            title: const Text("Language"),
+            trailing: const Text("English"),
+            onTap: () {},
+          ),
+          const Divider(),
+          ListTile(
+            leading: const Icon(Icons.delete_forever, color: Colors.red),
+            title: const Text("Delete Account", style: TextStyle(color: Colors.red)),
+            onTap: () => _confirmDeletion(context, ref),
+          ),
+          ListTile(
+            leading: const Icon(Icons.logout),
+            title: const Text("Logout"),
+            onTap: () => ref.read(authProvider.notifier).logout(),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _confirmDeletion(BuildContext context, WidgetRef ref) {
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text("Delete Account?"),
+        content: const Text("This action cannot be undone. All wallet balance will be forfeited."),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text("Cancel")),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(backgroundColor: Colors.red),
+            onPressed: () async {
+              await ref.read(dioProvider).delete('/auth/account');
+              ref.read(authProvider.notifier).logout();
+            },
+            child: const Text("Confirm Delete"),
+          ),
+        ],
+      ),
+    );// lib/core/network/auth_interceptor.dart
+class AuthInterceptor extends Interceptor {
+  final Dio dio;
+  final FlutterSecureStorage storage;
+
+  AuthInterceptor(this.dio, this.storage);
+
+  @override
+  void onError(DioException err, ErrorInterceptorHandler handler) async {
+    if (err.response?.statusCode == 401) {
+      final refreshToken = await storage.read(key: 'refresh_token');
+      if (refreshToken != null) {
+        try {
+          // Attempting silent refresh
+          final response = await dio.post('/auth/refresh', data: {'refresh_token': refreshToken});
+          final newToken = response.data['access_token'];
+          
+          await storage.write(key: 'jwt_token', value: newToken);
+
+          // Retry the original failed request
+          err.requestOptions.headers['Authorization'] = 'Bearer $newToken';
+          final retryResponse = await dio.fetch(err.requestOptions);
+          return handler.resolve(retryResponse);
+        } catch (e) {
+          // Refresh failed, logout user
+          await storage.deleteAll();
+        }
+      }
+    }
+    return super.onError(err, handler);
+  }
+}
+// lib/features/trip/data/directions_repository.dart
+class DirectionsRepository {
+  final Dio _dio;
+  DirectionsRepository(this._dio);
+
+  Future<List<LatLng>> getRoute(LatLng origin, LatLng destination) async {
+    final response = await _dio.get(
+      'https://maps.googleapis.com/maps/api/directions/json',
+      queryParameters: {
+        'origin': '${origin.latitude},${origin.longitude}',
+        'destination': '${destination.latitude},${destination.longitude}',
+        'key': 'YOUR_GOOGLE_MAPS_KEY',
+      },
+    );
+    // Logic to decode encoded polyline string from response
+    return _decodePolyline(response.data['routes'][0]['overview_polyline']['points']);
+  }
+}// lib/main.dart (Initialization)
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await Firebase.initializeApp();
+  
+  FirebaseMessaging.onBackgroundMessage(_firebaseMessagingBackgroundHandler);
+  
+  // Local Notifications for Foreground
+  const AndroidNotificationChannel channel = AndroidNotificationChannel(
+    'drive_india_high_res', 'Ride Alerts', importance: Importance.max,
+  );
+  
+  runApp(const ProviderScope(child: DriveIndiaApp()));
+}
+<!-- android/app/src/main/AndroidManifest.xml -->
+<manifest ...>
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    
+    <application ...>
+        <meta-data android:name="com.google.android.geo.API_KEY" android:value="${mapsApiKey}"/>
+        <service android:name="com.driveindia.LocationService" android:foregroundServiceType="location" />
+    </application>
+</manifest>
+// lib/features/wallet/data/payout_repository.dart
+Future<void> requestPayout(double amount) async {
+  if (amount < 100) throw Exception("Minimum withdrawal is ₹100");
+  
+  await _dio.post('/wallet/payout', data: {
+    'amount': amount,
+    'category': 'PAYOUT',
+  });
+}// lib/features/driver/utils/image_helper.dart
+Future<XFile?> processKYCImage(XFile image) async {
+  final fileSize = await image.length();
+  if (fileSize > 5 * 1024 * 1024) { // 5MB Limit
+    return await FlutterImageCompress.compressAndGetFile(
+      image.path, 
+      '${image.path}_compressed.jpg',
+      quality: 85,
+    );
+  }
+  return image;
+}
+// lib/l10n/app_en.arb
+{ "bookRide": "Book Your Ride", "payout": "Request Payout" }
+
+// lib/l10n/app_hi.arb
+{ "bookRide": "अपनी सवारी बुक करें", "payout": "पेआउट का अनुरोध करें" }
+  }
+}
